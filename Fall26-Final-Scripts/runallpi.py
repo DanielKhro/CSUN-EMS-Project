@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import socket
+import fcntl
 import subprocess
 import sys
 import time
@@ -10,6 +11,10 @@ from pathlib import Path
 PROJECT_DIR = Path(__file__).resolve().parent
 LOG_DIR = PROJECT_DIR / "logs"
 
+GRU_DIR = PROJECT_DIR / "gru_deploymentv2"
+GRU_SCRIPT = GRU_DIR / "run_gru_replay.py"
+GRU_PYTHON = GRU_DIR / ".venv" / "bin" / "python"
+
 # These programs are continuous services. They are started in this order but
 # run together; run_all.py does not wait for one to finish before starting the
 # next one.
@@ -18,6 +23,17 @@ SERVICES = [
     "ems_main.py",
     "pzems_mqtt.py",
     "hive_bridge.py",
+]
+
+GRU_ARGUMENTS = [
+    "--today",
+    "--match-current-time",
+    "--max-steps",
+    "96",
+    "--live",
+    "--publish",
+    "--mqtt-broker",
+    "127.0.0.1",
 ]
 
 STARTUP_DELAY_SECONDS = 2
@@ -53,11 +69,24 @@ def stop_services(processes: list[tuple[str, subprocess.Popen]]) -> None:
 
 
 def main() -> int:
-    missing = [name for name in SERVICES if not (PROJECT_DIR / name).is_file()]
+
+          
+    missing = [
+        PROJECT_DIR / name
+        for name in SERVICES
+        if not (PROJECT_DIR / name).is_file()
+    ]
+
+    if not GRU_SCRIPT.is_file():
+        missing.append(GRU_SCRIPT)
+    if not GRU_PYTHON.is_file():
+        missing.append(GRU_PYTHON)
+
     if missing:
-        print("Missing required script(s):")
-        for name in missing:
-            print(f"  - {PROJECT_DIR / name}")
+        print("Missing required file(s):")
+        for path in missing:
+            print(f"  - {path}")
+        print("Edit GRU_DIR near the top of runallpi.py if its folder moved.")
         return 1
 
     if not mqtt_is_available():
@@ -71,17 +100,35 @@ def main() -> int:
     processes: list[tuple[str, subprocess.Popen]] = []
     log_files = []
 
+    # The existing Pi services use the interpreter that launched runallpi.py.
+    # The GRU uses its own .venv Python directly, so no manual "source" command
+    # is necessary. Each service also receives the correct working directory.
+    service_commands = [
+        (
+            name,
+            [sys.executable, "-u", str(PROJECT_DIR / name)],
+            PROJECT_DIR,
+        )
+        for name in SERVICES
+    ]
+    service_commands.append(
+        (
+            "run_gru_replay.py",
+            [str(GRU_PYTHON), "-u", str(GRU_SCRIPT), *GRU_ARGUMENTS],
+            GRU_DIR,
+        )
+    )
+
     try:
-        for name in SERVICES:
-            script_path = PROJECT_DIR / name
-            log_path = LOG_DIR / f"{script_path.stem}.log"
+        for name, command, working_directory in service_commands:
+            log_path = LOG_DIR / f"{Path(name).stem}.log"
             log_file = log_path.open("a", encoding="utf-8", buffering=1)
             log_files.append(log_file)
 
             print(f"Starting {name}...")
             process = subprocess.Popen(
-                [sys.executable, "-u", str(script_path)],
-                cwd=PROJECT_DIR,
+                command,
+                cwd=working_directory,
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -91,6 +138,9 @@ def main() -> int:
             time.sleep(STARTUP_DELAY_SECONDS)
             return_code = process.poll()
             if return_code is not None:
+                if name == "run_gru_replay.py":
+                    print(f"GRU exited during startup (code {return_code}); other services remain running. Read {log_path}", flush=True)
+                    continue
                 print(
                     f"{name} failed during startup with code {return_code}.\n"
                     f"Read the error in: {log_path}"
@@ -99,13 +149,19 @@ def main() -> int:
 
             print(f"{name} is running. Log: {log_path}")
 
-        print("All energy-management services are running.")
+        print("Core energy-management services are running; GRU status is shown above.")
         print("Press Ctrl+C to stop all services safely.")
 
+        reported_exits = set()
         while True:
             for name, process in processes:
                 return_code = process.poll()
                 if return_code is not None:
+                    if name == "run_gru_replay.py":
+                        if name not in reported_exits:
+                            print(f"GRU stopped (code {return_code}); other services remain running. Read logs/run_gru_replay.log. Automatic predictions are no longer updating.", flush=True)
+                            reported_exits.add(name)
+                        continue
                     print(f"{name} stopped unexpectedly with code {return_code}.")
                     return 1
             time.sleep(1)
@@ -120,4 +176,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    with (PROJECT_DIR / ".runallpi.lock").open("a") as process_lock:
+        try:
+            fcntl.flock(process_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("Another runallpi launcher is already running in this folder.")
+        raise SystemExit(main())

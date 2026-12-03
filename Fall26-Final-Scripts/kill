@@ -1,0 +1,4 @@
+ How to shutdown:
+
+CTRL ALT T
+pkill -INT -f '[r]unallpi.py'

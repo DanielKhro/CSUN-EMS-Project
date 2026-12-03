@@ -1,0 +1,87 @@
+EMS MQTT reliability update
+
+This package contains four replacement scripts, with their deployment folder layout:
+  runallpi.py
+  ems_main.py
+  hive_bridge.py
+  gru_deploymentv2/run_gru_replay.py
+
+Use the existing Main_Scripts folder, model, dataset, virtual environment,
+BMS reader, PZEM reader and other configuration files. No packages need upgrading
+for the Paho MQTT 2.x installation shown in the supplied logs.
+
+INSTALL ON THE PI
+1. Stop the current runallpi.py launcher with Ctrl+C in its original terminal.
+   Check for other instances before starting again:
+     pgrep -af 'runallpi.py|run_gru_replay.py|hive_bridge.py|ems_main.py'
+   Stop any separately launched copies in their own terminals. The new lock
+   files prevent duplicate patched launchers/GRU instances in the same folder;
+   they cannot stop old, unpatched scripts or copies in other folders.
+
+2. Put ems_mqtt_fixes.zip in ~/Downloads. In a terminal:
+     cd ~/Desktop/Main_Scripts
+     backup_dir="ems_backup_$(date +%Y%m%d_%H%M%S)"
+     mkdir "$backup_dir"
+     cp --parents runallpi.py ems_main.py hive_bridge.py gru_deploymentv2/run_gru_replay.py "$backup_dir/"
+     unzip -o ~/Downloads/ems_mqtt_fixes.zip -d .
+
+3. Start with the same system Python/interpreter you previously used:
+     python3 runallpi.py
+
+4. In a second terminal, watch the connection messages:
+     cd ~/Desktop/Main_Scripts
+     tail -f logs/run_gru_replay.log logs/hive_bridge.log logs/ems_main.log
+
+EXPECTED BEHAVIOR
+- The GRU reports an accepted broker connection before it starts the replay.
+- A briefly lost MQTT connection is retried. Each GRU command waits for its own
+  QoS-1 broker acknowledgement; no second application publish is issued merely
+  because return code 4 means the first command was queued offline.
+- Initial connection timeout is 20 seconds. A disconnected pre-publish check
+  waits up to 20 seconds; an issued command waits up to 30 seconds for PUBACK.
+  Broker acknowledgement confirms receipt by the broker, not relay actuation.
+- A prolonged GRU MQTT failure stops the GRU with diagnostic logs instead of
+  silently ignoring missing commands. The launcher keeps the other EMS scripts
+  running and explicitly reports that predictions are no longer updating.
+- A normally finished replay also leaves the other scripts running. There is
+  no automatic GRU restart; check its log before restarting the prediction job.
+- The bridge runs its local and HiveMQ connection loops independently. Cloud
+  failure no longer prevents local routing from starting. Existing manual mode
+  remains in effect during transient cloud loss. App control needs cloud access.
+- Both MQTT clients exist before bridge callbacks start. A lock serializes
+  manual commands and prediction forwarding.
+- Returning to Auto or restoring a local connection uses a prediction received
+  within the previous 20 minutes; otherwise the existing grid startup fallback
+  is sent. Retained predictions without a verifiable age are ignored.
+  This is not a timer that changes relays after 20 minutes in normal operation:
+  absent a new command/reconnect/Auto selection, the last relay selection remains.
+  You may set EMS_PREDICTION_MAX_AGE_SECONDS before starting the launcher if needed.
+- The main EMS restores its subscriptions and requests the bridge's current
+  selection after reconnect. Malformed JSON/mode messages are ignored and logged.
+- Bridge restarts still start in Auto, matching the original startup behavior.
+  Manual mode is not persisted across a full bridge restart.
+
+VALIDATION
+Syntax checked for all replacement scripts. Regression checks covered actual
+Paho 2.x MQTT connection, publish acknowledgement and socket-drop recovery using
+an isolated local test broker; queued return-code-4 handling without an extra
+publish; manual override, cached predictions, stale fallback, offline cloud,
+reconnection, malformed commands and launcher handling of GRU exits.
+No access to your Pi, HiveMQ account or physical relays was used for testing.
+Full GRU inference was not run because the trained checkpoint/dataset were not
+included in the uploaded source package.
+
+SEPARATE DECISIONS THIS UPDATE DOES NOT CHANGE
+- GRU predictions currently affect calculated grid power, not the mode-selection
+  conditions in ems_realtime.py. Making forecast demand drive switching needs a
+  defined cost/energy rule and a separate controller change.
+- Replay is finite: the current launcher requests today's matching historical
+  date/time and stops at that CSV day's end. It does not roll over or read live
+  sensor history continuously. Editing the delay does not change model cadence.
+- The existing fallback uses present_minute where its comments describe hours.
+- Emergency input currently calls relays_off(), labeled grid by the existing code.
+- Mode 1/2 commands bypass measured SOC checks in ems_main.py. Controller-side SOC
+  is modeled rather than supplied from the battery reader.
+- GRID and CHARGE remain the same numeric relay command (2).
+Confirm the intended behavior of these items before changing electrical control
+or describing forecast-driven switching in the project report.

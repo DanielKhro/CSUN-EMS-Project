@@ -1,3 +1,4 @@
+
 import tkinter as tk
 import sys
 import paho.mqtt.client as mqtt
@@ -87,11 +88,17 @@ soc = 50  # Initial SOC value, will be updated from MQTT
 
 # Variable to later be setup to contain the value that is passed from the blynk relay control template
 # default to 0 for auto mode, 1 = battery power, 2 = grid power
-relay_mode = 0
+# Safe startup fallback: Grid until the bridge forwards a prediction.
+# Prediction messages continue to replace this value during Auto operation.
+relay_mode = 2
+selected_control_mode = "auto"  # Updated by the bridge for local display
 
 # MQTT Callback for message receipt
 def on_message(client, userdata, message):
-    global soc, pf_grid, pw_grid, volt_grid, curr_grid, pf_load, pw_load, volt_load, curr_load, relay_mode
+    global soc, pf_grid, pw_grid, volt_grid, curr_grid, pf_load, pw_load, volt_load, curr_load, relay_mode, selected_control_mode
+    if message.topic == "ems/status/selected_mode":
+        selected_control_mode = message.payload.decode("utf-8").strip().lower()
+        return
     update_time()
     payload = message.payload.decode("utf-8")
     data = json.loads(payload)
@@ -128,7 +135,8 @@ topics = [
     ("solar/battery/status",0),
     ("pzem/#",0),
     ("relay___mode/mode_select",0),
-    ("emergency/#",0)
+    ("emergency/#",0),
+    ("ems/status/selected_mode",1)
 ]
 
 client.subscribe(topics)
@@ -259,10 +267,12 @@ def update_readings():
     # Update the labels
     pf_grid_label.config(text=f"Grid PF: {pf_grid:.4f}")
     pw_grid_label.config(text=f"Grid Power: {pw_grid:.2f} W")
+    volt_grid_label.config(text=f"Grid Voltage: {volt_grid:.1f} V")
     curr_grid_label.config(text=f"Grid Current: {curr_grid:.2f} A")
     soc_label.config(text=f"SOC: {soc}%")
     pf_load_label.config(text=f"Load PF: {pf_load:.4f}")
     pw_load_label.config(text=f"Load Power: {pw_load:.2f} W")
+    volt_load_label.config(text=f"Load Voltage: {volt_load:.1f} V")
     curr_load_label.config(text=f"Load Current: {curr_load:.2f} A")
 
     # Control relays based on SOC and load
@@ -279,12 +289,15 @@ def update_font_size(event=None):
 
     # Apply the updated font to all labels
     current_mode_label.config(font=font)
+    mode_label.config(font=font)
     pf_grid_label.config(font=font)
     pw_grid_label.config(font=font)
+    volt_grid_label.config(font=font)
     curr_grid_label.config(font=font)
     soc_label.config(font=font)
     pf_load_label.config(font=font)
     pw_load_label.config(font=font)
+    volt_load_label.config(font=font)
     curr_load_label.config(font=font)
     relay1_label.config(font=font)
     relay2_label.config(font=font)
@@ -305,39 +318,134 @@ window.attributes("-fullscreen", True)
 window.bind("<Escape>", exit_fullscreen)  # Bind Escape key to exit fullscreen
 window.bind("<Configure>", update_font_size)  # Bind resize event to adjust font size
 
+# Scrollable full-screen monitoring area. Keep the original control logic unchanged.
+scroll_canvas = tk.Canvas(window, highlightthickness=0)
+scrollbar = tk.Scrollbar(window, orient="vertical", command=scroll_canvas.yview, width=22)
+scroll_canvas.configure(yscrollcommand=scrollbar.set)
+scrollbar.pack(side="right", fill="y")
+scroll_canvas.pack(side="left", fill="both", expand=True)
+content_frame = tk.Frame(scroll_canvas)
+content_window = scroll_canvas.create_window((0, 0), window=content_frame, anchor="nw")
+
+def update_scroll_region(event=None):
+    scroll_canvas.configure(scrollregion=scroll_canvas.bbox("all"))
+
+def resize_scroll_content(event):
+    scroll_canvas.itemconfigure(content_window, width=event.width)
+
+content_frame.bind("<Configure>", update_scroll_region)
+scroll_canvas.bind("<Configure>", resize_scroll_content)
+
+def scroll_with_wheel(event):
+    if event.num == 4:
+        scroll_canvas.yview_scroll(-2, "units")
+    elif event.num == 5:
+        scroll_canvas.yview_scroll(2, "units")
+    elif event.delta:
+        scroll_canvas.yview_scroll(-int(event.delta / 120) or (-1 if event.delta > 0 else 1), "units")
+
+window.bind_all("<MouseWheel>", scroll_with_wheel)
+window.bind_all("<Button-4>", scroll_with_wheel)
+window.bind_all("<Button-5>", scroll_with_wheel)
+
+# Finger-drag scrolling on the measurement labels and empty canvas.
+_touch_y = None
+
+def touch_start(event):
+    global _touch_y
+    _touch_y = event.y_root
+
+def touch_drag(event):
+    global _touch_y
+    if _touch_y is not None:
+        delta = _touch_y - event.y_root
+        scroll_canvas.yview_scroll(int(delta / 12), "units")
+        _touch_y = event.y_root
+
+def touch_end(event):
+    global _touch_y
+    _touch_y = None
+
 # Labels for display
-current_mode_label = tk.Label(window, text="Current Mode: Grid", font=("Helvetica", 18, "bold"))
-current_mode_label.pack(pady=10, fill="both", expand=True)
+current_mode_label = tk.Label(content_frame, text="Current Mode: Grid", font=("Helvetica", 18, "bold"))
+current_mode_label.pack(pady=7)
 
-pf_grid_label = tk.Label(window, text="Grid PF: ", font=("Helvetica", 14))
-pf_grid_label.pack(pady=10, fill='both', expand=True)
+# Local mode selection uses the same MQTT bridge arbitration as Flutter.
+# Do not set relay_mode directly: that would bypass manual override priority.
+def request_local_mode():
+    requested = selected_mode_var.get()
+    result = client.publish("ems/control/local_mode", requested, qos=1)
+    if result.rc != mqtt.MQTT_ERR_SUCCESS:
+        print(f"Failed to request local mode {requested}: {result.rc}")
+    else:
+        print(f"Local mode requested: {requested}")
 
-pw_grid_label = tk.Label(window, text="Grid Power: ", font=("Helvetica", 14))
-pw_grid_label.pack(pady=10, fill='both', expand=True)
+mode_label = tk.Label(content_frame, text="Control Mode", font=("Helvetica", 14))
+mode_label.pack(pady=(4, 0))
+selected_mode_var = tk.StringVar(value="auto")
+mode_frame = tk.Frame(content_frame)
+mode_frame.pack(pady=4)
+for mode_name in ("auto", "grid", "battery"):
+    tk.Radiobutton(
+        mode_frame,
+        text=mode_name.capitalize(),
+        variable=selected_mode_var,
+        value=mode_name,
+        indicatoron=False,
+        command=request_local_mode,
+        font=("Helvetica", 20, "bold"),
+        width=10,
+        padx=16,
+        pady=14,
+        selectcolor="#8bd69b"
+    ).pack(side="left", padx=6)
 
-curr_grid_label = tk.Label(window, text="Grid Current: ", font=("Helvetica", 14))
-curr_grid_label.pack(pady=10, fill='both', expand=True)
 
-soc_label = tk.Label(window, text=f"SOC: {soc}% ", font=("Helvetica", 14))
-soc_label.pack(pady=10, fill='both', expand=True)
+pf_grid_label = tk.Label(content_frame, text="Grid PF: ", font=("Helvetica", 14))
+pf_grid_label.pack(pady=7)
 
-pf_load_label = tk.Label(window, text="Load PF: ", font=("Helvetica", 14))
-pf_load_label.pack(pady=10, fill='both', expand=True)
+pw_grid_label = tk.Label(content_frame, text="Grid Power: ", font=("Helvetica", 14))
+pw_grid_label.pack(pady=7)
 
-pw_load_label = tk.Label(window, text="Load Power: ", font=("Helvetica", 14))
-pw_load_label.pack(pady=10, fill='both', expand=True)
+volt_grid_label = tk.Label(content_frame, text="Grid Voltage: ", font=("Helvetica", 14))
+volt_grid_label.pack(pady=7)
 
-curr_load_label = tk.Label(window, text="Load Current: ", font=("Helvetica", 14))
-curr_load_label.pack(pady=10, fill='both', expand=True)
+curr_grid_label = tk.Label(content_frame, text="Grid Current: ", font=("Helvetica", 14))
+curr_grid_label.pack(pady=7)
 
-relay1_label = tk.Label(window, text="Relay 1: OFF", font=("Helvetica", 14))
-relay1_label.pack(pady=10, fill='both', expand=True)
+soc_label = tk.Label(content_frame, text=f"SOC: {soc}% ", font=("Helvetica", 14))
+soc_label.pack(pady=7)
 
-relay2_label = tk.Label(window, text="Relay 2: OFF", font=("Helvetica", 14))
-relay2_label.pack(pady=10, fill='both', expand=True)
+pf_load_label = tk.Label(content_frame, text="Load PF: ", font=("Helvetica", 14))
+pf_load_label.pack(pady=7)
 
-relay3_label = tk.Label(window, text="Relay 3: OFF", font=("Helvetica", 14))
-relay3_label.pack(pady=10, fill='both', expand=True)
+pw_load_label = tk.Label(content_frame, text="Load Power: ", font=("Helvetica", 14))
+pw_load_label.pack(pady=7)
+
+volt_load_label = tk.Label(content_frame, text="Load Voltage: ", font=("Helvetica", 14))
+volt_load_label.pack(pady=7)
+
+curr_load_label = tk.Label(content_frame, text="Load Current: ", font=("Helvetica", 14))
+curr_load_label.pack(pady=7)
+
+relay1_label = tk.Label(content_frame, text="Relay 1: OFF", font=("Helvetica", 14))
+relay1_label.pack(pady=7)
+
+relay2_label = tk.Label(content_frame, text="Relay 2: OFF", font=("Helvetica", 14))
+relay2_label.pack(pady=7)
+
+relay3_label = tk.Label(content_frame, text="Relay 3: OFF", font=("Helvetica", 14))
+relay3_label.pack(pady=7)
+
+# Touch scrolling on labels (buttons keep their normal tap behavior).
+for widget in (current_mode_label, mode_label, pf_grid_label,
+               pw_grid_label, volt_grid_label, curr_grid_label,
+               soc_label, pf_load_label, pw_load_label,
+               volt_load_label, curr_load_label, relay1_label,
+               relay2_label, relay3_label, scroll_canvas):
+    widget.bind("<ButtonPress-1>", touch_start)
+    widget.bind("<B1-Motion>", touch_drag)
+    widget.bind("<ButtonRelease-1>", touch_end)
 
 # DataFrame for logging
 columns = [
